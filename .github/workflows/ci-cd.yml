@@ -1,0 +1,94 @@
+name: CI-CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    name: 1. Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Build backend
+        working-directory: backend
+        run: npm ci && node --check src/server.js
+
+  test:
+    name: 2. Automated tests
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Backend unit tests
+        working-directory: backend
+        run: npm ci && npm test
+
+  docker:
+    name: 3. Docker build and push
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push the three images
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          for service in frontend backend database; do
+            image="$DOCKER_USER/stm-$service"
+            docker build -t "$image:latest" -t "$image:${{ github.sha }}" "./$service"
+            docker push --all-tags "$image"
+          done
+
+  deploy:
+    name: 4. Deploy to Kubernetes and run Selenium
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create staging Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          config: k8s/kind-config.yaml
+          cluster_name: staging
+      - name: Deploy images from Docker Hub
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          sed -i "s|DOCKERHUB_USER|$DOCKER_USER|; s|:latest|:${{ github.sha }}|" k8s/database.yaml k8s/backend.yaml k8s/frontend.yaml
+          kubectl apply -f k8s/database.yaml -f k8s/backend.yaml -f k8s/frontend.yaml
+          kubectl rollout status deployment/database --timeout=240s
+          kubectl rollout status deployment/backend --timeout=180s
+          kubectl rollout status deployment/frontend --timeout=120s
+          kubectl get pods
+          kubectl get svc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Selenium tests
+        env:
+          APP_URL: http://localhost:30080
+        run: |
+          pip install -r selenium/requirements.txt
+          pytest selenium -v
+      - name: Show logs if something failed
+        if: failure()
+        run: |
+          kubectl get pods
+          kubectl logs deployment/backend --tail=50
